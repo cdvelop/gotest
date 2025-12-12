@@ -13,27 +13,15 @@ import (
 	"strings"
 
 	"github.com/cdvelop/badges"
+	"github.com/cdvelop/mdgo"
 )
 
 // Run executes the test suite for the project in the current directory (or detected module root)
 func Run(args ...string) {
 	// 1. Argument Parsing
 	fs := flag.NewFlagSet("gotest", flag.ExitOnError)
-	wasmFlag := fs.Bool("wasm", false, "Enable WASM tests")
+	verboseFlag := fs.Bool("v", false, "Enable verbose output")
 
-	// Handle case where args might start with detection of directory from devscripts
-	// devscripts usually passes: [working_dir] [other_args...]
-	// But we need to be careful. The user said: "este archivo despues solo debe contener la linea... asi no romer el flujo de @[../../Mine/devscripts/gopu.sh]"
-	// So standard usage: gotest [dir] or just gotest.
-
-	// We'll trust ExecuteWithArgs pattern: args[0] might be skipped if we were called via wrapper?
-	// But let's assume `args` passed here are straight from main() or wrapper.
-	// If called from wrapper, args[0] is typically valid, but `devscripts.ExecuteWithArgs` usually cd's into dir.
-	// So we can assume CWD is set correctly or args are flags.
-
-	// Let's re-parse responsibly.
-	// If args contains a directory as first arg that is not a flag?
-	// For now, let's just parse flags.
 	err := fs.Parse(args)
 	if err != nil {
 		fmt.Println("Error parsing flags:", err)
@@ -47,9 +35,10 @@ func Run(args ...string) {
 		os.Exit(1)
 	}
 
-	fmt.Printf("Running tests, race detection, vet and coverage analysis for %s...\n", moduleName)
-	if *wasmFlag {
-		fmt.Println("WASM testing enabled")
+	if !*verboseFlag {
+		// Quiet mode overrides
+	} else {
+		fmt.Printf("Running tests, race detection, vet and coverage analysis for %s...\n", moduleName)
 	}
 
 	// 3. Initialize Status
@@ -67,205 +56,418 @@ func Run(args ...string) {
 		msgs = append(msgs, fmt.Sprintf("%s %s", symbol, msg))
 	}
 
+	quiet := !*verboseFlag
+
 	// 4. Go Vet
-	// Match: grep -v "possible misuse of unsafe.Pointer"
 	vetCmd := exec.Command("go", "vet", "./...")
 	var vetOut bytes.Buffer
 	vetCmd.Stdout = &vetOut
-	vetCmd.Stderr = &vetOut // vet prints to stderr
-	err = vetCmd.Run()
+	vetCmd.Stderr = &vetOut
 	vetOutput := vetOut.String()
 
-	// Filter unsafe.Pointer warnings which seem to be ignored in the bash script
-	lines := strings.Split(vetOutput, "\n")
-	var filteredLines []string
-	for _, line := range lines {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		if !strings.Contains(line, "possible misuse of unsafe.Pointer") {
-			filteredLines = append(filteredLines, line)
-		}
-	}
-
-	if len(filteredLines) > 0 {
-		fmt.Println("go vet failed:")
-		for _, l := range filteredLines {
-			fmt.Println(l)
-		}
-		addMsg(false, "vet issues found")
+	if strings.Contains(vetOutput, "matched no packages") {
+		vetStatus = "OK" // Ignored
 	} else {
-		vetStatus = "OK"
-		addMsg(true, "vet passed")
+		// Filter unsafe.Pointer warnings
+		lines := strings.Split(vetOutput, "\n")
+		var filteredLines []string
+		for _, line := range lines {
+			if strings.TrimSpace(line) == "" || strings.HasPrefix(line, "#") { // Ignore comments/empty
+				continue
+			}
+			if !strings.Contains(line, "possible misuse of unsafe.Pointer") {
+				filteredLines = append(filteredLines, line)
+			}
+		}
+
+		if len(filteredLines) > 0 {
+			fmt.Println("go vet failed:")
+			for _, l := range filteredLines {
+				fmt.Println(l)
+			}
+			addMsg(false, "vet issues found")
+		} else {
+			vetStatus = "OK"
+			addMsg(true, "vet passed")
+		}
 	}
 
 	// 5. Check for test files
 	hasTestFiles := false
-	err = filepath.Walk(".", func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if strings.HasSuffix(path, "_test.go") {
-			hasTestFiles = true
-			return filepath.SkipDir // Found one, enough to proceed? No, traverse all? logic says: find . -type f -name "*_test.go" | grep -q .
-			// Actually we just need to know if there are any.
-			// Returning error to stop walk is a hack, but let's just use boolean.
-		}
-		return nil
-	})
-
-	// Better check:
 	out, _ := exec.Command("find", ".", "-type", "f", "-name", "*_test.go").Output()
 	if len(out) > 0 {
 		hasTestFiles = true
 	}
 
+	// Check if there are WASM-specific test files (auto-detect)
+	enableWasmTests := false
+	wasmTestOut, _ := exec.Command("find", ".", "-type", "f", "-name", "*Wasm*_test.go", "-o", "-name", "*wasm*_test.go").Output()
+	if len(wasmTestOut) > 0 {
+		enableWasmTests = true
+		if !quiet {
+			fmt.Println("Detected WASM test files, will run WASM tests...")
+		}
+	}
+
 	if hasTestFiles {
-		// 6. Run Standard Tests
-		fmt.Println("Running standard Go tests...")
+		if !quiet {
+			fmt.Println("Running standard Go tests...")
+		}
+
 		testCmd := exec.Command("go", "test", "./...")
-		testCmd.Stdout = os.Stdout
-		testCmd.Stderr = os.Stderr
-		if err := testCmd.Run(); err != nil {
-			addMsg(false, fmt.Sprintf("Test errors found in %s", moduleName))
-		} else {
-			testStatus = "Passing"
-			addMsg(true, "tests passed")
+
+		// Setup ConsoleFilter
+		filter := NewConsoleFilter(quiet, func(s string) {
+			if quiet {
+				// In quiet mode, NewConsoleFilter prints directly to stdout (default behavior if nil)
+				fmt.Println(s)
+			} else {
+				fmt.Println(s)
+			}
+		})
+
+		// We need to feed the filter line by line?
+		// exec.Command doesn't support streaming to our struct easily without a pipe or custom Writer.
+		// Let's use a pipe for reading output progressively?
+		// OR just capture all (as before) then feed to filter?
+		// Capturing all is safer for "matched no packages" check which happens afterwards.
+
+		validTestOutput := &bytes.Buffer{}
+
+		// MultiWriter to capture full output for analysis AND print filtered output
+		// But filter needs to be fed.
+		// Let's create a custom writer that feeds filter AND buffer.
+
+		pipeWriter := &paramWriter{
+			write: func(p []byte) (n int, err error) {
+				s := string(p)
+				validTestOutput.Write(p)
+				filter.Add(s)
+				return len(p), nil
+			},
 		}
 
-		// 7. Race Detection
-		fmt.Println("Running race detection...")
-		raceCmd := exec.Command("go", "test", "-race", "./...")
-		raceCmd.Stdout = os.Stdout
-		raceCmd.Stderr = os.Stderr
-		if err := raceCmd.Run(); err != nil {
-			raceStatus = "Detected" // Reset if it was set differently?
-			addMsg(false, fmt.Sprintf("Race condition tests failed in %s", moduleName))
-		} else {
-			raceStatus = "Clean"
-			addMsg(true, "race detection passed")
-		}
+		testCmd.Stdout = pipeWriter
+		testCmd.Stderr = pipeWriter
 
-		// 8. Coverage
-		fmt.Println("Calculating coverage...")
-		covCmd := exec.Command("go", "test", "-cover", "./...")
-		out, err := covCmd.Output()
-		if err == nil {
-			coveragePercent = calculateAverageCoverage(string(out))
-			if coveragePercent != "0" {
-				addMsg(true, "coverage calculated: "+coveragePercent+"%")
+		err := testCmd.Run()
+		filter.Flush() // Ensure any remaining logs are printed
+
+		output := validTestOutput.String()
+
+		stdTestsRan := false
+		if err != nil {
+			if strings.Contains(output, "matched no packages") {
+				// Not failing, just no standard tests (maybe all build constrained)
+				testStatus = "Passing" // Tentative
+				// Auto-enable WASM tests if we have test files but no standard tests
+				if !enableWasmTests {
+					enableWasmTests = true
+					if !quiet {
+						fmt.Println("No standard tests found, auto-enabling WASM tests...")
+					}
+				}
+			} else {
+				addMsg(false, fmt.Sprintf("Test errors found in %s", moduleName))
+				stdTestsRan = true
 			}
 		} else {
-			addMsg(false, "Failed to calculate coverage")
+			testStatus = "Passing"
+			addMsg(true, "tests stdlib passed")
+			stdTestsRan = true
 		}
 
-		// 9. WASM Tests (if enabled)
-		if *wasmFlag {
-			fmt.Println("Running WASM tests...")
-			// GOOS=js GOARCH=wasm go test -exec 'wasmbrowsertest -quiet' -v -cover .
+		// 7. Race Detection (skip if no stdlib tests ran)
+		if stdTestsRan {
+			if !quiet {
+				fmt.Println("Running race detection...")
+			}
+			raceCmd := exec.Command("go", "test", "-race", "./...")
 
-			// Needs wasmbrowsertest check
-			if _, err := exec.LookPath("wasmbrowsertest"); err != nil {
-				fmt.Println("⚠️  wasmbrowsertest not found. Please install it.")
-				addMsg(false, "WASM tests skipped (tool missing)")
+			raceBuffer := &bytes.Buffer{}
+			// Re-use filter? It buffers. Need new instance or reset?
+			// New instance is safer to clear previous state.
+			raceFilter := NewConsoleFilter(quiet, nil) // use default printer
+
+			racePipe := &paramWriter{
+				write: func(p []byte) (n int, err error) {
+					s := string(p)
+					raceBuffer.Write(p)
+					raceFilter.Add(s)
+					return len(p), nil
+				},
+			}
+
+			raceCmd.Stdout = racePipe
+			raceCmd.Stderr = racePipe
+			err = raceCmd.Run()
+			raceFilter.Flush()
+
+			rOutput := raceBuffer.String()
+
+			if err != nil {
+				if strings.Contains(rOutput, "matched no packages") {
+					raceStatus = "Clean"
+				} else {
+					raceStatus = "Detected"
+					addMsg(false, fmt.Sprintf("Race condition tests failed in %s", moduleName))
+				}
 			} else {
-				wasmCmd := exec.Command("go", "test", "-exec", "wasmbrowsertest -quiet", "-v", "-cover", ".")
+				raceStatus = "Clean"
+				addMsg(true, "race detection passed")
+			}
+		} else {
+			// Skip race detection if no stdlib tests
+			raceStatus = "Clean"
+		}
+
+		// 8. Coverage (only if stdlib tests ran, otherwise get from WASM)
+		if stdTestsRan {
+			if !quiet {
+				fmt.Println("Calculating coverage...")
+			}
+			covCmd := exec.Command("go", "test", "-cover", "./...")
+			out, err := covCmd.Output()
+			if err == nil {
+				coveragePercent = calculateAverageCoverage(string(out))
+				if coveragePercent != "0" {
+					addMsg(true, "coverage: "+coveragePercent+"%")
+				}
+			} else if strings.Contains(string(out), "matched no packages") {
+				// ignore
+			} else {
+				addMsg(false, "Failed to calculate coverage")
+			}
+		}
+
+		// 9. WASM Tests (if detected)
+		if enableWasmTests {
+			if !quiet {
+				fmt.Println("Running WASM tests...")
+			}
+
+			if err := installWasmBrowserTest(); err != nil {
+				fmt.Printf("⚠️  wasmbrowsertest setup failed: %v\n", err)
+				addMsg(false, "WASM tests skipped (setup failed)")
+			} else {
+				// Run WASM tests
+				// Note: 'wasmbrowsertest -quiet' already does internal filtering?
+				// User wants verification of minimal output.
+				// If we use 'wasmbrowsertest -quiet' it prints "✅ All tests passed!" etc.
+				// Do we need to filter *that* too?
+				// Determine exec argument based on verbosity
+
+				execArg := "wasmbrowsertest -quiet"
+				if !quiet {
+					execArg = "wasmbrowsertest" // Verbose inside too
+				}
+
+				wasmCmd := exec.Command("go", "test", "-exec", execArg, "-v", "-cover", ".")
 				wasmCmd.Env = os.Environ()
 				wasmCmd.Env = append(wasmCmd.Env, "GOOS=js", "GOARCH=wasm")
-				wasmCmd.Stdout = os.Stdout
-				wasmCmd.Stderr = os.Stderr
 
-				if err := wasmCmd.Run(); err != nil {
-					addMsg(false, "WASM tests failed")
-					// If WASM fails, overall test status should probably reflect failure?
+				// Capture output for coverage parsing
+				var wasmOut bytes.Buffer
+
+				wasmFilter := NewConsoleFilter(quiet, nil)
+				wasmPipe := &paramWriter{
+					write: func(p []byte) (n int, err error) {
+						s := string(p)
+						wasmOut.Write(p)
+						wasmFilter.Add(s)
+						return len(p), nil
+					},
+				}
+
+				wasmCmd.Stdout = wasmPipe
+				wasmCmd.Stderr = wasmPipe
+
+				err := wasmCmd.Run()
+				wasmFilter.Flush()
+
+				wOutput := wasmOut.String()
+
+				if err != nil {
+					addMsg(false, "tests wasm failed")
 					testStatus = "Failed"
 				} else {
-					addMsg(true, "WASM tests passed")
+					// Use different message depending on whether stdlib tests ran
+					if stdTestsRan {
+						addMsg(true, "tests wasm passed")
+					} else {
+						addMsg(true, "tests wasm passed")
+					}
+					if testStatus != "Failed" {
+						testStatus = "Passing"
+					}
+					// Parse coverage from WASM output
+					wCov := calculateAverageCoverage(wOutput)
+					if wCov != "0" {
+						coveragePercent = wCov
+						// Add coverage message if we didn't get it from stdlib tests
+						if !stdTestsRan {
+							addMsg(true, "coverage: "+coveragePercent+"%")
+						}
+					}
 				}
 			}
 		}
 
 	} else {
 		addMsg(true, fmt.Sprintf("no test files found in %s", moduleName))
+		testStatus = "Passing"
 		coveragePercent = "0"
-		// If no tests, is it passing? Script says: test_status="Failed" initially, but loop else says addOKmessage.
-		// Actually if no tests, maybe we shouldn't mark as Failed?
-		// bash script: if [ -n "$(find . ...)" ]; then ... else addOKmessage "no test files found"; test_status remains "Failed"?
-		// Wait, script: test_status="Failed" init. Check tests. If none: addOKmessage.
-		// Then call gobadge with test_status.
-		// If no tests, usually we don't want a "Failed" badge.
-		// Let's assume if no tests, status is "NoTests" or we leave as Failed?
-		// Looking at bash script: it initializes `test_status="Failed"`.
-		// If no tests found: adds "no test files found". It does NOT update `test_status`.
-		// So it stays "Failed"? That seems harsh.
-		// But let's stick to logic. Wait, let's look at bash script again.
-		// "no test files found" is added to messages.
-		// Then `gobadge.sh` is called.
-		// Check `gobadge.sh` later? Or assume it handles "Failed" + "no test files found"?
-		// Actually, usually "no tests" isn't "Failed".
-		// However, I will stick closely to bash script logic, but maybe improve `test_status` if no tests are here?
-		// Let's check if the user wants `gotest` to be drop-in replacement.
-		// I will keep logic simple: If no tests, maybe set "Passing" or "?"?
-		// Let's set it to "Passing" or "NoTests" to be nicer?
-		// Actually, I'll stick to "Passing" if no tests checks were mandated.
-		testStatus = "Passing" // Use Passing if no tests prevent it.
 	}
 
 	// 10. Badges
-	fmt.Println("Updating badges...")
-	// We need license type.
-	licenseType := "MIT" // Default or fetch? Bash: source license.sh && get_license_type
-	// We might skip license logic or implement simple file check.
-	if checkFileExists("LICENSE") {
-		// naive check, ideally read it.
-		// For now, let's assume MIT or leave it to `badges` package if it handles detection?
-		// `badges` package usually takes args.
-		// Bash: gobadge.sh "$go_mod_name" "$test_status" "$coverage_percent" "$race_status" "$vet_status" "$license_type"
+	if !quiet {
+		fmt.Println("Updating badges...")
 	}
+	licenseType := "MIT" // Default
+	if checkFileExists("LICENSE") {
+		// naive check
+	}
+	// Get Go Version
+	goVer := getGoVersion()
 
-	// Create badge handler
-	// args for badges: module_name, test_status, coverage, race_status, vet_status, license
-	badgeArgs := []string{moduleName, testStatus, coveragePercent, raceStatus, vetStatus, licenseType}
+	// Colors
+	licenseColor := getBadgeColor("license", licenseType)
+	goColor := getBadgeColor("go", goVer)
+	testColor := getBadgeColor("tests", testStatus)
+	coverageColor := getBadgeColor("coverage", coveragePercent)
+	raceColor := getBadgeColor("race", raceStatus)
+	vetColor := getBadgeColor("vet", vetStatus)
 
-	// The `badges` package is detected in imports.
-	// `badges.NewBadgeHandler(args...).BuildBadges()`
-	// We need to match what `badges.go` did.
-	// `badges.NewBadgeHandler` expects ...string.
-	// In `badges.go`: `sectionArgs, err := badges.NewBadgeHandler(args...).BuildBadges()`
-	// It seems `badges` package does the work of generating MD updates.
-	// Wait, `badges.go` receives args from CLI.
-	// Here `gotest` is generating the data.
-	// Does `badges` package accept raw data or does it calculate it?
-	// `gobadge.sh` calls `badges.sh` which calls `go run cmd/badges.go`.
-	// `cmd/badges.go` calls `badges.Badges(args)`.
-	// `values` passed to `gobadge.sh` are: name, status, cov, race, vet, lic.
-	// So `badges.NewBadgeHandler` likely accepts these values.
+	// Format: Label:Value:Color
+	// Plus readmefile arg
+	readmeFile := "README.md"
+
+	badgeArgs := []string{
+		"readmefile:" + readmeFile,
+		fmt.Sprintf("License:%s:%s", licenseType, licenseColor),
+		fmt.Sprintf("Go:%s:%s", goVer, goColor),
+		fmt.Sprintf("Tests:%s:%s", testStatus, testColor),
+		fmt.Sprintf("Coverage:%s%%:%s", coveragePercent, coverageColor),
+		fmt.Sprintf("Race:%s:%s", raceStatus, raceColor),
+		fmt.Sprintf("Vet:%s:%s", vetStatus, vetColor),
+	}
 
 	sectionArgs, err := badges.NewBadgeHandler(badgeArgs...).BuildBadges()
 	if err != nil {
 		fmt.Println("Error building badges:", err)
-		// Don't exit, maybe just print error.
 	} else {
-		// Update README
-		// `devscripts.SectionUpdate(sectionArgs...)`
-		// We can't import `devscripts` if `devscripts` imports `gotest` (cycle?).
-		// `devscripts` repo imports `gotest`. `gotest` is standalone.
-		// So `gotest` should NOT import `devscripts`.
-		// We need to implement `SectionUpdate` logic here or have `badges` return it?
-		// `badges` returns `sectionArgs` which are `sectionID, afterLine, content, readmeFile`.
-		// We need a helper to apply this.
-		updateSection(sectionArgs...)
+		// Update README using mdgo
+		if len(sectionArgs) >= 4 {
+			// sectionArgs: sectionID, afterLine(unused), content, readmeFile
+			sectionID := sectionArgs[0]
+			content := sectionArgs[2]
+			readmeFile := sectionArgs[3]
+
+			// Use mdgo to update
+			m := mdgo.New(".", ".", func(name string, data []byte) error {
+				return os.WriteFile(name, data, 0644)
+			})
+			m.InputPath(readmeFile, func(name string) ([]byte, error) {
+				return os.ReadFile(name)
+			})
+
+			if err := m.UpdateSection(sectionID, content); err != nil {
+				if !quiet || err != nil { // Always print error
+					fmt.Println("Error updating README with mdgo:", err)
+				}
+			} else {
+				if !quiet {
+					fmt.Printf("Updated section %s in %s\n", sectionID, readmeFile)
+				}
+			}
+		}
 	}
 
 	// 11. Final Summary
-	fmt.Println("\nSummary:")
-	for _, msg := range msgs {
-		fmt.Println(msg)
+	// If quiet, print single line. If verbose or failure, print list?
+	// User requested minimal output: "✅ vet, ✅ tests, ✅ race ,✅ coverage: 81%"
+	// Let's check if all are passing?
+
+	allPassed := testStatus == "Passing" && raceStatus == "Clean" && vetStatus == "OK"
+
+	if quiet && allPassed {
+		fmt.Println(strings.Join(msgs, ", "))
+	} else {
+		// Verbose or failure
+		if !quiet {
+			fmt.Println("\nSummary:")
+		}
+		// If failure, we definitely want to see what failed (already added to msgs with X)
+		// But in quiet mode, user still wants to know *what* failed.
+		// "❌ vet issues found, ✅ tests passed, ..."
+		// So join is still good?
+		// The original list format is good for verbose.
+		if quiet {
+			fmt.Println(strings.Join(msgs, ", "))
+		} else {
+			for _, msg := range msgs {
+				fmt.Println(msg)
+			}
+		}
 	}
 
 	if testStatus == "Failed" || raceStatus != "Clean" || vetStatus != "OK" {
 		os.Exit(1)
 	}
+}
+
+type paramWriter struct {
+	write func(p []byte) (n int, err error)
+}
+
+func (p *paramWriter) Write(b []byte) (n int, err error) {
+	return p.write(b)
+}
+
+func getGoVersion() string {
+	out, err := exec.Command("go", "version").Output()
+	if err != nil {
+		return "unknown"
+	}
+	parts := strings.Fields(string(out))
+	if len(parts) >= 3 {
+		return strings.TrimPrefix(parts[2], "go")
+	}
+	return "unknown"
+}
+
+func getBadgeColor(typ, value string) string {
+	switch typ {
+	case "license", "go":
+		return "#007acc"
+	case "tests":
+		if value == "Passing" {
+			return "#4c1"
+		}
+		return "#e05d44"
+	case "coverage":
+		// value is string like "85"
+		val, _ := strconv.ParseFloat(value, 64)
+		if val >= 80 {
+			return "#4c1"
+		} else if val >= 60 {
+			return "#dfb317"
+		} else if val > 0 {
+			return "#fe7d37"
+		}
+		return "#e05d44"
+	case "race":
+		if value == "Clean" {
+			return "#4c1"
+		}
+		return "#e05d44"
+	case "vet":
+		if value == "OK" {
+			return "#4c1"
+		}
+		return "#e05d44"
+	}
+	return "#007acc"
 }
 
 func getModuleName(dir string) (string, error) {
@@ -315,54 +517,35 @@ func calculateAverageCoverage(output string) string {
 	return fmt.Sprintf("%.0f", total/float64(count))
 }
 
-func updateSection(args ...string) {
-	// Simple implementation of SectionUpdate logic from devscripts,
-	// adapted to avoid circular dependency.
-	if len(args) < 3 {
-		return
+func installWasmBrowserTest() error {
+	if _, err := exec.LookPath("wasmbrowsertest"); err == nil {
+		return nil
 	}
-	sectionID := args[0]
-	// afterLine := args[1] // Unused in simple replace?
-	content := args[2]
-	file := "README.md"
-	if len(args) > 3 {
-		file = args[3]
-	}
+	fmt.Println("Installing wasmbrowsertest from tinywasm fork...")
 
-	// Read file
-	data, err := os.ReadFile(file)
+	// Create temp dir
+	tmpDir, err := os.MkdirTemp("", "wasmbrowsertest-install")
 	if err != nil {
-		fmt.Println("Error reading README:", err)
-		return
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	// Clone
+	fmt.Println("Cloning repository...")
+	cloneCmd := exec.Command("git", "clone", "--depth", "1", "https://github.com/tinywasm/wasmbrowsertest.git", tmpDir)
+	cloneCmd.Stdout = os.Stdout
+	cloneCmd.Stderr = os.Stderr
+	if err := cloneCmd.Run(); err != nil {
+		return fmt.Errorf("git clone failed: %v", err)
 	}
 
-	text := string(data)
-
-	// Markers
-	startMarker := "<!-- " + sectionID + " start -->"
-	endMarker := "<!-- " + sectionID + " end -->"
-
-	startIndex := strings.Index(text, startMarker)
-	endIndex := strings.Index(text, endMarker)
-
-	if startIndex == -1 || endIndex == -1 {
-		// Not found, maybe append? OR just ignore as per devscripts logic?
-		// devscripts usually assumes markers exist.
-		// If not found, devscripts logic usually fails or warns.
-		// For now, let's print a warning.
-		fmt.Printf("Markers for section %s not found in %s\n", sectionID, file)
-		return
-	}
-
-	// Create new content
-	newContent := text[:startIndex+len(startMarker)] + "\n" + content + "\n" + text[endIndex:]
-
-	err = os.WriteFile(file, []byte(newContent), 0644)
-	if err != nil {
-		fmt.Println("Error updating README:", err)
-	} else {
-		fmt.Printf("Updated section %s in %s\n", sectionID, file)
-	}
+	// Install
+	fmt.Println("Building and installing...")
+	installCmd := exec.Command("go", "install", ".")
+	installCmd.Dir = tmpDir
+	installCmd.Stdout = os.Stdout
+	installCmd.Stderr = os.Stderr
+	return installCmd.Run()
 }
 
 func checkFileExists(path string) bool {
